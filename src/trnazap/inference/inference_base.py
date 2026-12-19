@@ -17,6 +17,7 @@ from uuid import UUID
 from ..config.model_config import ModelConfig, ModelLoader, config_file
 from ..feeders import SequenceStandardizer, standardize_signal
 from ..storages import InferenceResults, InferenceMetadata, ReadResultDetailed
+from ..utils.variable_region import DEFAULT_REGION_METHOD, validate_region_method
 from ..utils import PathSet
 from ..io import ZIRShardManager
 
@@ -89,7 +90,10 @@ class InferenceBase(ABC):
         self,
         config: Union[ModelConfig, str, Dict],
         device: Optional[torch.device] = None,
+        region_method: str = DEFAULT_REGION_METHOD,
     ) -> None:
+        # How each read's variable_region_range is computed (utils.variable_region)
+        self.region_method = validate_region_method(region_method)
         self.config: ModelConfig = ModelConfig.load_config(cfg=config)
         # File name only: paths are machine-specific; the weights are pinned by hash
         self.config_name = config_file(config).name if isinstance(config, str) else None
@@ -152,6 +156,7 @@ class InferenceBase(ABC):
             checkpoint_sha256=self.checkpoint_sha256,
             run_id=run_id,
             trnazap_version=_trnazap_version(),
+            region_method=self.region_method,
         )
 
     def __enter__(self) -> "InferenceBase":

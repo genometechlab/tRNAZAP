@@ -86,7 +86,8 @@ class SingleReadInference(InferenceBase):
             _logits=logits,
             num_chunks=num_chunks,
             chunk_size=self.config.chunk_size,
-            cropped=cropped
+            cropped=cropped,
+            region_method=self.region_method,
         )
         
         aux_out = dict()

@@ -20,6 +20,9 @@ from .inference_base import InferenceBase, preprocess_signal
 from ..config.model_config import ModelConfig, ModelLoader
 from ..feeders import SequenceStandardizer, collate_fn
 from ..storages import InferenceResults, InferenceMetadata, ReadResultDetailed, ReadResult
+from ..utils.variable_region import (
+    DEFAULT_REGION_METHOD, REGION_METHODS, locate_variable_region, validate_region_method,
+)
 from ..utils import PathSet
 from ..io import ZIRWriter, ZIRShardManager
 from ..io.archive_writer import new_run_id, run_id_of_tmp_dir
@@ -132,6 +135,22 @@ def add_batching_arguments(parser) -> None:
         "conservative; values above 1 exceed that size (warned). The longest reads "
         "always use --batch-size. More reads are held in memory while batches "
         "fill (see README).",
+    )
+
+
+def add_region_method_argument(parser) -> None:
+    """Add --region-method to an argparse parser."""
+    parser.add_argument(
+        "--region-method",
+        choices=REGION_METHODS,
+        default=DEFAULT_REGION_METHOD,
+        help="How the variable (tRNA) region of each read is located from the "
+        "segmentation output. max_sum (default): the stretch the model most "
+        "consistently calls tRNA; stray tRNA tokens far from it are ignored. "
+        "viterbi: the best labelling in which the read's segments follow their "
+        "order (same as CRF smoothing). first_last: from the first to the last token "
+        "called tRNA (the method used before this option existed). Recorded in the "
+        "output's metadata.",
     )
 
 
@@ -306,6 +325,7 @@ class Inference(InferenceBase):
         length_buckets: Optional[Sequence[int]] = DEFAULT_LENGTH_BUCKETS,
         bucket_batch_scaling: float = DEFAULT_BUCKET_BATCH_SCALING,
         num_workers: int = DEFAULT_NUM_WORKERS,
+        region_method: str = DEFAULT_REGION_METHOD,
     ) -> None:
         """
         Args
@@ -327,8 +347,14 @@ class Inference(InferenceBase):
                         runs (torch DataLoader workers). 0 = prepare them in the
                         main process, one batch after another (slower; for
                         debugging)
+        region_method : How each read's variable region is located from the
+                        segmentation logits: "max_sum" (default), "viterbi" or
+                        "first_last" (see utils.variable_region). Computed
+                        for the whole batch on the device; recorded in the
+                        output's metadata
         """
         # Validate before loading the model, so bad values fail fast
+        validate_region_method(region_method)
         if num_workers < 0:
             raise ValueError(f"num_workers must be >= 0, got {num_workers}")
         self.num_workers = int(num_workers)
@@ -346,7 +372,7 @@ class Inference(InferenceBase):
         self.bucket_batch_scaling = float(bucket_batch_scaling)
         self._logged_batch_sizes: set = set()  # batch sizes whose bucket table was logged
 
-        super().__init__(config=config, device=device)
+        super().__init__(config=config, device=device, region_method=region_method)
         self.save_raw = save_raw
 
     def predict(
@@ -603,6 +629,7 @@ class Inference(InferenceBase):
         host = {k: v.cpu().numpy() for k, v in outputs.items()}
         meta = batch_t["metadata"]
         num_tokens = meta["num_tokens"].tolist()
+        regions = self._batch_regions(outputs, num_tokens)
 
         results = []
         for i, read_id in enumerate(meta["read_id"]):
@@ -621,14 +648,30 @@ class Inference(InferenceBase):
                 _logits=logits,
                 num_chunks=num_chunks,
                 chunk_size=self.config.chunk_size,
-                cropped=cropped
+                cropped=cropped,
+                region_method=self.region_method,
+                _variable_region=None if regions is None else regions[i],
             )
             if not self.save_raw:
                 result = result.to_compressed()
             results.append(result)
         
         return results
-    
+
+    def _batch_regions(self, outputs: Dict, num_tokens: List[int]) -> Optional[List[Tuple[int, int]]]:
+        """Variable region (start, end) in samples for every read of the batch, computed
+        on the device in one go, for every region_method; None when the model has no
+        segmentation output."""
+        seg = outputs.get("segmentation")
+        if seg is None:
+            return None
+        tokens = locate_variable_region(seg, num_tokens, self.region_method).tolist()
+        chunk = self.config.chunk_size
+        return [
+            (-1, -1) if first < 0 else (first * chunk, (last + 1) * chunk - 1)
+            for first, last in tokens
+        ]
+
     @staticmethod
     def _resolve_read_ids(
         read_ids: Optional[List[str]],

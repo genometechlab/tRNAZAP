@@ -38,6 +38,9 @@ class InferenceMetadata:
     checkpoint_sha256: Optional[str] = None
     run_id: Optional[str] = None                   # shared by every shard of one run
     trnazap_version: Optional[str] = None
+    # How variable_region_range was computed. Archives written before this field
+    # existed have no value, and they used "first_last", hence that default.
+    region_method: str = "first_last"
 
     @classmethod
     def from_dict(cls, data: dict) -> "InferenceMetadata":

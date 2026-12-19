@@ -69,6 +69,7 @@ class ZIRReader:
         "record_count",
         "_format_versions",
         "metadata_dict",
+        "_region_method",
         "_index",
         "_S_U16",
         "_S_U32",
@@ -143,6 +144,9 @@ class ZIRReader:
         if len(metadata_dicts) > 1:
             self._check_metadata_compatibility(metadata_dicts)
         self.metadata_dict = metadata_dicts[0]
+        # How the reads' variable_region_range is computed; archives written before
+        # the method was recorded used first_last
+        self._region_method = self.metadata_dict.get("region_method", "first_last")
 
         self._index: Optional[Dict[str, Dict[str, Any]]] = None
         if index:
@@ -446,7 +450,8 @@ class ZIRReader:
                 off += bytes_needed
 
             from ..storages import ReadResultDetailed  # type: ignore
-            return ReadResultDetailed(read_id=rid, _logits=logits, num_chunks=num_chunks, chunk_size=chunk_size, cropped=cropped)
+            return ReadResultDetailed(read_id=rid, _logits=logits, num_chunks=num_chunks, chunk_size=chunk_size, cropped=cropped,
+                                      region_method=self._region_method)
 
         elif record_kind == 1:
             # -------- SUMMARY record (compressed) --------
@@ -469,6 +474,7 @@ class ZIRReader:
                 num_chunks=num_chunks,
                 chunk_size=chunk_size,
                 cropped=bool(summary.get("cropped", False)),
+                region_method=self._region_method,
             )
 
         else:
@@ -524,6 +530,14 @@ class ZIRReader:
             for field in must_match:
                 if ref.get(field) != m.get(field):
                     raise ValueError(f"Metadata mismatch in {self._paths[i]}: {field} differs")
+            # Missing = written before the method was recorded = first_last
+            ref_method = ref.get("region_method", "first_last")
+            if m.get("region_method", "first_last") != ref_method:
+                raise ValueError(
+                    f"Metadata mismatch in {self._paths[i]}: region_method differs "
+                    f"({m.get('region_method', 'first_last')!r} vs {ref_method!r} in {self._paths[0]}); "
+                    "open archives made with different region methods separately"
+                )
         # Optional: warn on soft fields
         for field in ["float_dtype"]:
             vals = {m.get(field) for m in metas}

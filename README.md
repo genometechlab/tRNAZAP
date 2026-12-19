@@ -19,6 +19,7 @@
     - [In memory — `InferenceResults`](#in-memory--inferenceresults)
     - [On disk — `ZIRReader`](#on-disk--zirreader)
     - [The read object — `ReadResultDetailed` vs `ReadResult`](#the-read-object--readresultdetailed-vs-readresult)
+    - [Variable region](#variable-region)
   - [1.3 Inference visualization](#13-inference-visualization)
 - [2. Alignment](#2-alignment)
   - [2.1 `trnazap align`](#21-trnazap-align)
@@ -122,6 +123,7 @@ infer_engine = Inference(
     # length_buckets=None,        # turn off length-grouped batching (on by default)
     # bucket_batch_scaling=0.0,   # experimental, see "Length-grouped batching"
     # num_workers=4,              # processes preparing reads while the model runs
+    # region_method="max_sum",    # how the variable region is located, see "Variable region"
 )
 
 results = infer_engine.predict(
@@ -174,6 +176,7 @@ trnazap infer \
 | `--length-buckets` | Length groups for batching, as token counts (`128,192,...`), or `none` to turn grouping off (default: see [below](#length-grouped-batching)) |
 | `--bucket-batch-scaling` | ⚠️ _Experimental._ Larger batches for shorter reads; `0` = off (default). See [below](#length-grouped-batching) |
 | `--num-workers` | Processes that read and prepare reads while the model runs (default: `4`; `0` = no extra processes, slower, for debugging). See [below](#length-grouped-batching) |
+| `--region-method` | How each read's variable region is located: `max_sum` (default), `viterbi` or `first_last`. See [Variable region](#variable-region) |
 
 #### `trnazap infer-multi` (multi-GPU)
 
@@ -203,6 +206,7 @@ trnazap infer-multi \
 | `--length-buckets` | Same as for `infer` |
 | `--bucket-batch-scaling` | Same as for `infer` (⚠️ _experimental_) |
 | `--num-workers` | Same as for `infer`, **per GPU** (4 GPUs × 4 workers = 16 processes) |
+| `--region-method` | Same as for `infer` |
 
 > 💡 The result is several `.zir` shards. Feed them all to `trnazap align` at
 > once (`--inference shard0.zir shard1.zir ...`), or open them together with a
@@ -371,6 +375,7 @@ yielded transparently by `InferenceResults` and `ZIRReader`.
 r.read_id
 r.classification_pred     # top predicted class index, or None
 r.variable_region_range   # (start, end) signal indices; (-1, -1) if none found
+r.region_method           # how variable_region_range was found (see "Variable region")
 r.copy()
 
 results.label_names[r.classification_pred]   # map index -> class name
@@ -378,7 +383,7 @@ results.label_names[r.classification_pred]   # map index -> class name
 
 **`ReadResultDetailed`** (full — `save_raw=True`) additionally exposes logits,
 probabilities and predictions for all three tasks (**classification**,
-**segmentation**, **fragmentation**), plus CRF smoothing:
+**segmentation**, **fragmentation**):
 
 ```python
 # Classification (read-level)
@@ -398,25 +403,56 @@ r.preds
 r.probs
 r.logits
 
-# CRF-smoothed segmentation predictions
-smoothed = r.get_smoothed_segmentation_preds()             # device='cpu' by default
-smoothed, (start, end) = r.get_smoothed_segmentation_preds(
-    return_variable_region_range=True,
-)
+# Variable region by another method than the one used at inference
+r.get_variable_region_range("viterbi")     # "first_last", "max_sum" or "viterbi"
 ```
 
+> ⚠️ `r.get_smoothed_segmentation_preds()` (CRF smoothing) is deprecated. For the
+> CRF variable region use `r.get_variable_region_range("viterbi")`, which gives
+> the same region.
+
 **`ReadResult`** (compressed — the default) keeps only a small summary and drops
-the per-chunk arrays, probabilities, logits, and smoothing:
+the per-chunk arrays, probabilities and logits:
 
 ```python
 r.top3_classes            # np.ndarray of the top-3 class indices (largest first)
 r.classification_pred     # == top3_classes[0]
-r.variable_region_range   # from the raw (argmax) segmentation
+r.variable_region_range   # found at inference time, by r.region_method
 r.fragmented              # bool: was the read predicted fragmented?
 ```
 
 > 💡 To use detailed-only members after inference, guard with
 > `isinstance(r, ReadResultDetailed)` — compressed reads won't have them.
+
+### Variable region
+
+The model labels every chunk of a read as tRNA, 3′ adapter, 5′ adapter or
+trimmed start. `variable_region_range` turns those labels into one stretch of
+signal, in one of three ways (`region_method=` in Python, `--region-method` on
+the command line):
+
+| Method | How the region is found |
+|---|---|
+| `max_sum` (default) | The stretch the model most consistently calls tRNA, weighted by how confident it is. A stray chunk called tRNA far from the rest is ignored; a short dip inside the tRNA is bridged. |
+| `viterbi` | The best labelling of the whole read in which the segments follow their order along the read (3′ adapter, tRNA, 5′ adapter), each as one piece. Same result as CRF smoothing. A read with both adapters always gets a region. |
+| `first_last` | From the first to the last chunk called tRNA. One stray chunk stretches the region to it. This was the only method before `region_method` existed. |
+
+About 1 read in 70 has stray tRNA chunks. On held-out reads with known
+tRNA positions, `max_sum` and `viterbi` were closer to the true region than
+`first_last` about twice as often as they were further from it. Most reads get
+the same region from every method.
+
+- **Recorded in the output.** The method is stored in the run's metadata
+  (`results.metadata.region_method`) and on every read (`r.region_method`).
+  Archives written before this option existed read as `first_last`, which is
+  what they used. Archives made with different methods can't be opened
+  together.
+- **Switching later.** Detailed reads (`--save-raw`) keep everything needed:
+  `r.get_variable_region_range("viterbi")` gives the region by any method.
+  Compressed reads store only the region itself, so the method can't be
+  changed after inference.
+- **Older trnazap versions** don't know about the method: opening a detailed
+  archive made with `max_sum` or `viterbi`, they compute `first_last` regions.
 
 ## 1.3 Inference visualization
 
@@ -443,7 +479,9 @@ figs = vis.visualize([results[r] for r in results.read_ids[:5]])
 
 `visualize(...)` accepts:
 
-- `apply_crf_smoothing` (default `True`) — overlay CRF-smoothed segmentation
+- `plot_variable_region` (default `True`) — add a track with the read's variable
+  region, found by the read's region method (`apply_crf_smoothing`, the old name,
+  still works but is deprecated)
 - `plot_probabilities` (default `True`)
 - `plot_signal` (default `True`)
 - `ground_truth_segmentations` — optional list of per-chunk ground-truth labels

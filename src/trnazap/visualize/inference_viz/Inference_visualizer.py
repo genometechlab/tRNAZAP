@@ -35,7 +35,7 @@ DEFAULT_CLASS_LABELS = {
 # Visualization parameters
 VIZ_PARAMS = {
     "pred_y": 1100,
-    "pred_smooth_y": 1250,
+    "region_y": 1250,
     "prob_y": 1400,
     "gt": 1550,
     "bar_height": 100,
@@ -87,12 +87,20 @@ class ZAPInferenceVisualizer:
     def visualize(
         self,
         read_results: Union[List[ReadResultDetailed], ReadResultDetailed],
-        apply_crf_smoothing: bool = True,
+        plot_variable_region: bool = True,
         plot_probabilities: bool = True,
         plot_signal: bool = True,
         ground_truth_segmentations: List[int] = None,
         figure_size: Tuple[int, int] = (16, 8),
+        apply_crf_smoothing: Optional[bool] = None,
     ) -> Union[plt.Figure, List[plt.Figure]]:
+        if apply_crf_smoothing is not None:
+            warnings.warn(
+                "apply_crf_smoothing is deprecated and no longer smooths; it now sets "
+                "plot_variable_region (the read's variable region track)",
+                DeprecationWarning, stacklevel=2,
+            )
+            plot_variable_region = apply_crf_smoothing
         single_input = isinstance(read_results, ReadResultDetailed) or isinstance(read_results, ReadResult)
         if single_input:
             read_results = [read_results]
@@ -107,7 +115,7 @@ class ZAPInferenceVisualizer:
             fig = self._create_visualization(
                 read_result=read_result,
                 signal=signal,
-                apply_crf_smoothing=apply_crf_smoothing,
+                plot_variable_region=plot_variable_region,
                 plot_probabilities=plot_probabilities,
                 plot_signal=plot_signal,
                 ground_truth_segmentations=ground_truth_segmentations,
@@ -120,7 +128,7 @@ class ZAPInferenceVisualizer:
         self,
         read_result: Union[ReadResultDetailed,ReadResult],
         signal: np.ndarray,
-        apply_crf_smoothing: bool,
+        plot_variable_region: bool,
         plot_probabilities: bool,
         plot_signal: bool,
         ground_truth_segmentations: List[int],
@@ -147,10 +155,10 @@ class ZAPInferenceVisualizer:
                 # Predictions
                 self._plot_segmentations(ax, read_result.segmentation_preds, read_result.chunk_size,
                                     "Pred.", VIZ_PARAMS["pred_y"])
-                if apply_crf_smoothing:
-                    predictions_smooth = read_result.get_smoothed_segmentation_preds(device=self.device)
-                    self._plot_segmentations(ax, predictions_smooth, read_result.chunk_size,
-                                        "Pred. (CRF)", VIZ_PARAMS["pred_smooth_y"])
+                if plot_variable_region:
+                    self._plot_variable_region(ax, read_result,
+                                               f"Region ({read_result.region_method})",
+                                               VIZ_PARAMS["region_y"])
 
             # Probabilities
             if plot_probabilities and read_result.segmentation_probs is not None:
@@ -162,18 +170,7 @@ class ZAPInferenceVisualizer:
         
         elif isinstance(read_result, ReadResult):
             predicted_cls = read_result.top3_classes[0]
-            if apply_crf_smoothing:
-                warnings.warn("Cannot apply the CRF smoothing on ReadResult."+
-                            " Requires raw ReadResultDetailed,"+
-                            " Pass save_raw=True to inference to get raw ReadResultDetaileds")
-        
-            variable_region_range = read_result.variable_region_range
-            start_ = variable_region_range[0]//read_result.chunk_size
-            end_ = ((variable_region_range[1]+1)//read_result.chunk_size)-1
-            preds_array = np.zeros((read_result.num_chunks))-1
-            preds_array[start_:end_+1]=0
-            self._plot_segmentations(ax, preds_array, read_result.chunk_size,
-                                    "Pred.", VIZ_PARAMS["pred_y"])
+            self._plot_variable_region(ax, read_result, "Pred.", VIZ_PARAMS["pred_y"])
             
             
         # Format
@@ -203,13 +200,22 @@ class ZAPInferenceVisualizer:
         scaler = SequenceScaler(scale=self.signal_scale, offset=0)
         return scaler.fit_transform([signal])[0].reshape(-1)
 
-    def _apply_crf_smoothing(self, logits: np.ndarray) -> Optional[np.ndarray]:
-        try:
-            from ...utils import crf_smoothing
-            return crf_smoothing(logits, device=self.device)
-        except (ImportError, Exception) as e:
-            logger.warning(f"CRF smoothing failed: {e}")
-            return None
+    def _plot_variable_region(
+        self,
+        ax: plt.Axes,
+        read_result: Union[ReadResultDetailed, ReadResult],
+        label: str,
+        y_position: float,
+    ) -> None:
+        """Track with the read's variable region (variable_region_range) as tRNA."""
+        variable_region_range = read_result.variable_region_range
+        if variable_region_range is None:  # model without segmentation output
+            return
+        start_ = variable_region_range[0]//read_result.chunk_size
+        end_ = ((variable_region_range[1]+1)//read_result.chunk_size)-1
+        preds_array = np.zeros((read_result.num_chunks))-1
+        preds_array[start_:end_+1]=0
+        self._plot_segmentations(ax, preds_array, read_result.chunk_size, label, y_position)
 
     def _plot_signal(self, ax: plt.Axes, signal: np.ndarray) -> None:
         # Optionally rasterize the heavy line to keep PDF file size light

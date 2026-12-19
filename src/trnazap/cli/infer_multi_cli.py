@@ -11,7 +11,9 @@ from pathlib import Path
 import torch
 
 from ..inference import Inference
-from ..inference.pod5_inferer import add_batching_arguments, collect_read_ids
+from ..inference.pod5_inferer import (
+    add_batching_arguments, add_region_method_argument, collect_read_ids,
+)
 from ..io.archive_writer import finalize_tmp_dir, make_tmp_dir, warn_existing_outputs
 from .logging_setup import setup_worker_logging
 
@@ -84,6 +86,7 @@ def register_subparser(subparsers):
     )
 
     add_batching_arguments(parser)
+    add_region_method_argument(parser)
 
     parser.set_defaults(func=run_infer_multi)
 
@@ -132,6 +135,7 @@ def _gpu_worker(
     length_buckets,
     bucket_batch_scaling: float,
     num_workers: int,
+    region_method: str,
 ):
     setup_worker_logging(log_queue, prefix=f"[GPU {gpu_idx}] ")
     shard_idx = None
@@ -144,6 +148,7 @@ def _gpu_worker(
             length_buckets=length_buckets,
             bucket_batch_scaling=bucket_batch_scaling,
             num_workers=num_workers,
+            region_method=region_method,
             counters=counters,
             log_settings=gpu_idx == 0,  # same settings on every GPU: log them once
         )
@@ -251,6 +256,7 @@ def run_infer_multi(args):
                     args.length_buckets,
                     args.bucket_batch_scaling,
                     args.num_workers,
+                    args.region_method,
                 ),
                 name=f"gpu{gpu_idx}",
             )

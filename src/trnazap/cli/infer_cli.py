@@ -8,7 +8,7 @@ from typing import Optional
 import torch
 
 from ..inference import Inference
-from ..inference.pod5_inferer import add_batching_arguments
+from ..inference.pod5_inferer import add_batching_arguments, add_region_method_argument
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,7 @@ def register_subparser(subparsers):
     )
 
     add_batching_arguments(parser)
+    add_region_method_argument(parser)
 
     parser.set_defaults(func=run_infer)
 
@@ -102,6 +103,7 @@ def run_infer(args):
         length_buckets=args.length_buckets,
         bucket_batch_scaling=args.bucket_batch_scaling,
         num_workers=args.num_workers,
+        region_method=args.region_method,
     )
 
     # run prediction

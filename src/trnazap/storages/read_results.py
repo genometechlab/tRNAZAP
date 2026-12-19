@@ -9,8 +9,13 @@ from typing import (
 )
 from dataclasses import dataclass
 import logging
+import warnings
 
 from scipy.special import softmax  # hoisted from three separate in-method imports
+
+from ..utils.variable_region import (
+    LEGACY_REGION_METHOD, TRNA_CLASS, locate_variable_region, validate_region_method,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -26,6 +31,12 @@ class ReadResultDetailed:
     computed lazily and cached. This assumes ``_logits`` is not mutated after
     construction. Treat returned probability/prediction arrays as read-only —
     they are shared across accesses, so mutating one in place would persist.
+
+    ``region_method`` says how ``variable_region_range`` is computed (see
+    utils.variable_region). ``_variable_region`` is set by the inference
+    engine, which computes the region for a whole batch at once; it must come
+    from ``region_method``. Left as None, the region is computed from this
+    read's own logits on first access.
     """
 
     read_id: str
@@ -33,9 +44,12 @@ class ReadResultDetailed:
     num_chunks: int
     chunk_size: int
     cropped: bool
+    region_method: str = LEGACY_REGION_METHOD
+    _variable_region: Optional[Tuple[int, int]] = None  # (start, end) in samples, precomputed
 
     def __post_init__(self):
-        """Validate logits shapes."""
+        """Validate the region method and logits shapes."""
+        validate_region_method(self.region_method)
         if self.segmentation_logits is not None:
             if self.segmentation_logits.ndim != 2:
                 raise ValueError(f"segmentation_logits must be 2D, got shape {self.segmentation_logits.shape}")
@@ -160,22 +174,49 @@ class ReadResultDetailed:
 
     @cached_property
     def variable_region_range(self) -> Optional[Tuple[int, int]]:
-        """(start, end) of the predicted variable region.
+        """(start, end) sample of the predicted variable region, by ``region_method``.
 
-        (-1, -1) if no token was predicted as variable region; None if the model
-        has no segmentation output.
+        (-1, -1) if no variable region was found; None if the model has no
+        segmentation output.
         """
-        preds = self.segmentation_preds
-        if preds is None:
+        if self._variable_region is not None:
+            return self._variable_region
+        return self.get_variable_region_range(self.region_method)
+
+    def get_variable_region_range(self, method: str) -> Optional[Tuple[int, int]]:
+        """(start, end) sample of the variable region by ``method`` ("first_last",
+        "max_sum" or "viterbi"), computed from this read's logits; not cached.
+
+        (-1, -1) if no variable region was found; None if the model has no
+        segmentation output.
+        """
+        validate_region_method(method)
+        if self.segmentation_logits is None:
             return None
-        return self._locate_region_of_interest(preds, 0)
+        import torch  # deferred: keeps importing the storages light
+        # A copy: logits read from a ZIR are read-only buffers, which torch warns about
+        seg = torch.tensor(self.segmentation_logits)[None]
+        first, last = locate_variable_region(seg, [seg.shape[1]], method)[0].tolist()
+        if first < 0:
+            return (-1, -1)
+        return (first * self.chunk_size, (last + 1) * self.chunk_size - 1)
 
     def get_smoothed_segmentation_preds(
         self,
         device: Union["torch.device", str] = 'cpu',
         return_variable_region_range: bool = False
     ) -> Optional[Union[np.ndarray, tuple]]:
-        """Apply CRF smoothing to segmentation predictions."""
+        """Apply CRF smoothing to segmentation predictions.
+
+        .. deprecated::
+            For the variable region use ``get_variable_region_range("viterbi")``,
+            which gives the same region without pytorch-crf.
+        """
+        warnings.warn(
+            "ReadResultDetailed.get_smoothed_segmentation_preds is deprecated; for the "
+            "variable region use get_variable_region_range('viterbi')",
+            DeprecationWarning, stacklevel=2,
+        )
         if self.segmentation_logits is not None:
             try:
                 from ..utils import CRFSmoother  # deferred: heavy optional dependency
@@ -183,7 +224,7 @@ class ReadResultDetailed:
                 predictions_smooth = smoother.decode(self.segmentation_logits,
                                                       lengths=[self.num_chunks])
                 if return_variable_region_range:
-                    region = self._locate_region_of_interest(predictions_smooth, 0)
+                    region = self._first_to_last(predictions_smooth, TRNA_CLASS)
                     return predictions_smooth, region
                 return predictions_smooth
             except ImportError as e:
@@ -193,7 +234,20 @@ class ReadResultDetailed:
         return None
 
     def _locate_region_of_interest(self, preds: np.ndarray, region_id: int) -> Tuple[int, int]:
-        """Identify the start and end positions of a specific class in predictions."""
+        """Identify the start and end positions of a specific class in predictions.
+
+        .. deprecated::
+            Use ``get_variable_region_range("first_last")``.
+        """
+        warnings.warn(
+            "ReadResultDetailed._locate_region_of_interest is deprecated; "
+            "use get_variable_region_range('first_last')",
+            DeprecationWarning, stacklevel=2,
+        )
+        return self._first_to_last(preds, region_id)
+
+    def _first_to_last(self, preds: np.ndarray, region_id: int) -> Tuple[int, int]:
+        # Kept only for the two deprecated methods above
         indices = np.where(preds == region_id)[0]
         if indices.size > 0:
             start_ = indices[0].item()
@@ -212,14 +266,16 @@ class ReadResultDetailed:
             num_chunks=self.num_chunks,
             chunk_size=self.chunk_size,
             cropped=self.cropped,
+            region_method=self.region_method,
+            _variable_region=self._variable_region,
         )
 
     def to_compressed(self) -> "ReadResult":
         """
         Convert this ReadResultDetailed into a lightweight ReadResult.
 
-        Keeps the top-3 classification classes, the variable-region range derived
-        from the raw (argmax) segmentation, and a boolean fragmentation flag. Outputs
+        Keeps the top-3 classification classes, the variable-region range (by
+        ``region_method``), and a boolean fragmentation flag. Outputs
         the model doesn't predict are None (top-3 is empty without classification).
 
         Returns:
@@ -231,7 +287,7 @@ class ReadResultDetailed:
         else:
             top3 = np.empty((0,), dtype=int)
 
-        # --- variable region from raw (argmax) segmentation; None if not predicted ---
+        # --- variable region by region_method; None if not predicted ---
         variable_region = self.variable_region_range
 
         # --- fragmentation -> boolean flag; None if not predicted ---
@@ -247,7 +303,8 @@ class ReadResultDetailed:
             fragmented=fragmented,
             num_chunks=self.num_chunks,
             chunk_size=self.chunk_size,
-            cropped=self.cropped
+            cropped=self.cropped,
+            region_method=self.region_method,
         )
 
     # ------------------------------------------------------------------------
@@ -275,6 +332,10 @@ class ReadResult:
     num_chunks: int
     chunk_size: int
     cropped: bool
+    region_method: str = LEGACY_REGION_METHOD         # how variable_region_range was computed
+
+    def __post_init__(self):
+        validate_region_method(self.region_method)
 
     @property
     def classification_pred(self) -> Optional[int]:
@@ -292,6 +353,7 @@ class ReadResult:
             num_chunks=self.num_chunks,
             chunk_size=self.chunk_size,
             cropped=self.cropped,
+            region_method=self.region_method,
         )
 
 
@@ -317,6 +379,7 @@ class ReadResultLike(Protocol):
     num_chunks: int
     chunk_size: int
     cropped: bool
+    region_method: str
 
     @property
     def variable_region_range(self) -> Optional[Tuple[int, int]]: ...
