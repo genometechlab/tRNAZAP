@@ -437,18 +437,14 @@ the command line):
 | `viterbi` | The best labelling of the whole read in which the segments follow their order along the read (3′ adapter, tRNA, 5′ adapter), each as one piece. Same result as CRF smoothing. A read with both adapters always gets a region. |
 | `first_last` | From the first to the last chunk called tRNA. One stray chunk stretches the region to it. This was the only method before `region_method` existed. |
 
-About 1 read in 70 has stray tRNA chunks. On held-out reads with known
-tRNA positions, `max_sum` and `viterbi` were closer to the true region than
-`first_last` about twice as often as they were further from it. Most reads get
-the same region from every method.
-
 - **Recorded in the output.** The method is stored in the run's metadata
   (`results.metadata.region_method`) and on every read (`r.region_method`).
   Archives written before this option existed read as `first_last`, which is
   what they used. Archives made with different methods can't be opened
   together.
 - **Switching later.** Detailed reads (`--save-raw`) keep everything needed:
-  `r.get_variable_region_range("viterbi")` gives the region by any method.
+  `r.get_variable_region_range(method)` gives the region by any of the three
+  methods (`"first_last"`, `"max_sum"` or `"viterbi"`), whatever the run used.
   Compressed reads store only the region itself, so the method can't be
   changed after inference.
 - **Older trnazap versions** don't know about the method: opening a detailed
