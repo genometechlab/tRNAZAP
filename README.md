@@ -28,8 +28,8 @@
 # Installation
 
 ```bash
-git clone https://github.com/genometechlab/tRNA_zap.git
-cd tRNA_zap
+git clone https://github.com/genometechlab/tRNAZAP.git
+cd tRNAZAP
 pip install -e .
 ```
 
@@ -121,6 +121,7 @@ infer_engine = Inference(
     save_raw=False,
     # length_buckets=None,        # turn off length-grouped batching (on by default)
     # bucket_batch_scaling=0.0,   # experimental, see "Length-grouped batching"
+    # num_workers=4,              # processes preparing reads while the model runs
 )
 
 results = infer_engine.predict(
@@ -172,6 +173,7 @@ trnazap infer \
 | `--force-cpu` | Force CPU-only inference (default: use CUDA if available) |
 | `--length-buckets` | Length groups for batching, as token counts (`128,192,...`), or `none` to turn grouping off (default: see [below](#length-grouped-batching)) |
 | `--bucket-batch-scaling` | ⚠️ _Experimental._ Larger batches for shorter reads; `0` = off (default). See [below](#length-grouped-batching) |
+| `--num-workers` | Processes that read and prepare reads while the model runs (default: `4`; `0` = no extra processes, slower, for debugging). See [below](#length-grouped-batching) |
 
 #### `trnazap infer-multi` (multi-GPU)
 
@@ -200,12 +202,15 @@ trnazap infer-multi \
 | `--no-progress` | Disable per-worker progress bars |
 | `--length-buckets` | Same as for `infer` |
 | `--bucket-batch-scaling` | Same as for `infer` (⚠️ _experimental_) |
+| `--num-workers` | Same as for `infer`, **per GPU** (4 GPUs × 4 workers = 16 processes) |
 
 > 💡 The result is several `.zir` shards. Feed them all to `trnazap align` at
 > once (`--inference shard0.zir shard1.zir ...`), or open them together with a
 > single `ZIRReader([...])`.
 
-#### Length-grouped batching
+<a id="length-grouped-batching"></a>
+<details>
+<summary><b>Length-grouped batching</b> (on by default): how reads are batched, memory use, and the batching options</summary>
 
 Reads in a batch are padded to the length of the longest one, and padding is
 wasted GPU work. To keep it small, inference groups reads of similar length
@@ -236,12 +241,16 @@ In simulation they cut the padding from 50–80% of every batch to about 5%.
   are looked up by read ID everywhere, so nothing downstream depends on the
   order. With `--shard-size`, each shard holds the reads that were done
   together.
-- **Memory.** A group's reads wait in memory until there are `--batch-size` of
-  them; whatever is left at the end of the input is processed as smaller
-  batches. So up to about *groups × batch size* reads can be waiting: with the
-  21 default groups and `--batch-size 1024`, about 21,500 reads. That is
-  typically under 1 GB of signal, and at most about 1.7 GB if every group fills
-  up with reads at its upper length (`chunk_size` 54; less for 36).
+- **Memory.** Reads are prepared by several processes at once
+  (`--num-workers`, default 4), and each one groups its own share of the reads.
+  A group's reads wait in memory until there are `--batch-size` of them;
+  whatever is left at the end of the input is processed as smaller batches. So
+  up to about *workers × groups × batch size* reads can be waiting. Per worker,
+  with the 21 default groups and `--batch-size 1024`, that is about 21,500
+  reads: typically under 1 GB of signal, and at most about 1.7 GB if every group
+  fills up with reads at its upper length (`chunk_size` 54; less for 36). With
+  the default 4 workers, multiply by 4 (typically a few GB, at most about
+  7 GB). Lower `--num-workers` or `--batch-size` if RAM is tight.
 - **Custom groups.** `--length-buckets 128,192,256,384` sets your own
   boundaries; `--length-buckets none` turns grouping off and batches reads in
   POD5 order, as before. In Python, pass `length_buckets=[128, 192, 256, 384]`
@@ -276,9 +285,17 @@ The actual batch size per group is logged when the run starts.
 
 > ⚠️ Larger batches also mean more reads waiting in memory while their groups
 > fill: at `M = 1` with the default groups, up to about 107 × `--batch-size`
-> reads (≈110,000 at `--batch-size 1024`), i.e. up to about 5.6 GB of signal
-> (`chunk_size` 54). Check that the machine has the RAM to spare — `infer-multi`
-> needs this once per GPU.
+> reads **per worker** (≈110,000 at `--batch-size 1024`), i.e. up to about
+> 5.6 GB of signal per worker (`chunk_size` 54), so up to about 22 GB with the
+> default 4 workers. Check that the machine has the RAM to spare, or lower
+> `--num-workers`; `infer-multi` needs this once per GPU.
+
+> 💡 On macOS and Windows the worker processes start by re-importing your
+> script, so Python scripts that call `predict()` need the usual
+> `if __name__ == "__main__":` guard (or pass `num_workers=0`). On Linux, and
+> in notebooks, nothing is needed.
+
+</details>
 
 ## 1.2 Working with results
 
